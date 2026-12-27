@@ -623,7 +623,7 @@ def _parse_quality_scores(fh, seq_len, variant, phred_offset, prev):
     for chunk in _line_generator(fh, skip_blanks=False):
         if chunk:
             if chunk.startswith("@") and qual_len == seq_len:
-                return np.hstack(phred_scores), chunk
+                break
             else:
                 if not prev:
                     _blank_error("after '+' or within quality scores")
@@ -642,12 +642,17 @@ def _parse_quality_scores(fh, seq_len, variant, phred_offset, prev):
                     )
                 )
         prev = chunk
+    else:
+        chunk = None
 
     if qual_len != seq_len:
         raise FASTQFormatError(
             "Found incomplete/truncated FASTQ record at end of file."
         )
-    return np.hstack(phred_scores), None
+    # Most records have a single quality line, already decoded into an array.
+    if len(phred_scores) == 1:
+        return phred_scores[0], chunk
+    return np.hstack(phred_scores), chunk
 
 
 def _sequences_to_fastq(

@@ -295,6 +295,16 @@ class TestReaders(unittest.TestCase):
              r'incomplete/truncated.*end of file')
         ]]
 
+    def test_single_and_wrapped_quality_lines(self):
+        # An @ starts a new record only after all scores have been read.
+        data = "@a\nAC\n+\n@!\n@b\nAC\n+\n!\n@\n@c\nAC\n+\n!!"
+        records = list(_fastq_to_generator(io.StringIO(data), variant="sanger"))
+        self.assertEqual([s.metadata["id"] for s in records], ["a", "b", "c"])
+        for record, expected in zip(records, ([31, 0], [0, 31], [0, 0])):
+            scores = record.positional_metadata["quality"]
+            self.assertEqual(scores.dtype, np.uint8)
+            np.testing.assert_array_equal(scores, expected)
+
     def test_fastq_to_generator_valid_files(self):
         for valid_files, kwargs, components in self.valid_configurations:
             for valid in valid_files:

@@ -83,6 +83,11 @@ class PhredDecoderTests(unittest.TestCase):
             _decode_qual_to_phred('AaB', variant='illumina1.8')
         self.assertIn('[0, 62]', str(cm.exception))
 
+    def test_signed_phred_offset_below_range(self):
+        # A signed NumPy offset can produce negative scores without wrapping.
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            _decode_qual_to_phred("@?A", phred_offset=np.int64(64))
+
     def test_custom_phred_offset(self):
         ascii_chars = '*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\'
         obs = _decode_qual_to_phred(ascii_chars, phred_offset=42)
