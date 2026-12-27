@@ -33,7 +33,7 @@ def _decode_qual_to_phred(qual_str, variant=None, phred_offset=None):
     )
     qual = np.frombuffer(qual_str.encode("ascii"), dtype=np.uint8) - phred_offset
 
-    if np.any((qual > phred_range[1]) | (qual < phred_range[0])):
+    if qual.size and (qual.max() > phred_range[1] or qual.min() < phred_range[0]):
         raise ValueError(
             "Decoded Phred score is out of range [%d, %d]."
             % (phred_range[0], phred_range[1])
