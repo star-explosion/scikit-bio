@@ -1,0 +1,133 @@
+name: Compare FASTQ decoding, array assembly and complete reads
+on:
+  push:
+    branches: ['verify/fastq-scores-95809e9']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12', numpy: 'numpy==2.0.2', pandas: 'pandas<3'}
+          - {python: '3.13', numpy: 'numpy>=2', pandas: 'pandas>=3'}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 587511f4ee453447fb221d020b62a3dde04e4592
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify sources and build from this checkout
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 587511f4ee453447fb221d020b62a3dde04e4592
+          test "$(git rev-parse HEAD^)" = 95809e9f41e9ef97d7831f848aa8205d12f7fb87
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          python -m pip install setuptools wheel cython '${{ matrix.numpy }}' '${{ matrix.pandas }}' pytest pytest-cov
+          python -m pip install --no-build-isolation -e . '${{ matrix.numpy }}' '${{ matrix.pandas }}'
+      - name: Test FASTQ and shared IO helpers
+        run: python -m pytest -q skbio/io/format/tests/test_fastq.py skbio/io/format/tests/test_base.py --disable-warnings
+      - name: Compare upstream, both changes separately and together
+        run: |
+          python -u - <<'PY'
+          import ast, itertools, time, statistics, random, sys, subprocess, platform, gzip
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          import skbio
+          import skbio.io.format.fastq as fq
+          from skbio.io.format import _base as b
+          assert Path(fq.__file__).resolve()==Path('skbio/io/format/fastq.py').resolve()
+          assert Path(b.__file__).resolve()==Path('skbio/io/format/_base.py').resolve()
+          print("ENV",platform.python_version(),np.__version__,pd.__version__,skbio.__version__)
+          def original(mod, name):
+              path=Path(mod.__file__).relative_to(Path.cwd())
+              tree=ast.parse(subprocess.check_output(['git','show','HEAD^:'+str(path)]))
+              fn=next(f for f in tree.body if isinstance(f,ast.FunctionDef) and f.name==name)
+              scope=vars(mod).copy()
+              exec(compile(ast.Module(body=[fn],type_ignores=[]),'original','exec'),scope)
+              return scope[name]
+          old_decode=original(b,'_decode_qual_to_phred')
+          new_decode=b._decode_qual_to_phred
+          old_parse=original(fq,'_parse_quality_scores')
+          new_parse=fq._parse_quality_scores
+          def check(fn,text,kw):
+              try:
+                  q=fn(text,**kw)
+                  return q.dtype.str,q.shape,q.tobytes(),q.flags.writeable
+              except Exception as e:
+                  return type(e),str(e)
+          cases=0
+          chars=[chr(i) for i in range(128)]+['','ö','\ud800','!~','A!@','@?!','!'*8193,'@'*80000]
+          options=[dict(variant=v)for v in ['sanger','illumina1.3','illumina1.8','solexa','unknown',None]]
+          options += [dict(phred_offset=v)for v in list(range(32,128))+[np.int64(64),np.uint8(64),np.int16(33),33.5]]
+          for kw,text in itertools.product(options,chars):
+              a,c=[check(f,text,kw)for f in (old_decode,new_decode)]
+              assert a==c,(kw,text[:5],a,c)
+              cases+=1
+          print('CONTROL',cases,'decoder outcomes match including errors and dtype')
+          def choose(n):
+              fn=[old_parse,new_parse][n%2]
+              fn.__globals__['_decode_qual_to_phred']=[old_decode,new_decode][n//2]
+              fq._parse_quality_scores=fn
+          def records(path):
+              return skbio.read(str(path),format='fastq',variant='sanger')
+          def dump(path,n):
+              choose(n)
+              items=[]
+              try:
+                  for rec in records(path):
+                      scores=rec.positional_metadata['quality']
+                      items.append((str(rec),rec.metadata,scores.dtype.str,scores.to_numpy().tobytes()))
+              except Exception as e:
+                  return items,type(e).__name__,str(e)
+              return items,None,None
+          data=Path('skbio/io/format/tests/data')
+          files=sorted(data.glob('*.fastq'))
+          assert files
+          for path in files:
+              ref=dump(path,0)
+              assert all(dump(path,k)==ref for k in [1,2,3]),path
+          print('CONTROL',len(files),'repository files match including failures')
+          rng=random.Random(40921)
+          print('CONTROL order upstream / reuse line / range check / both. Median ms for skbio.read through consumption.')
+          for label,path in [('short',Path('short.fastq')),('wrapped',Path('wrapped.fastq')),('short-gz',Path('short.fastq.gz')),('fixture',data/'longreads_original_sanger.fastq')]:
+              if label!='fixture':
+                  def sample(i):
+                      seq=''.join(rng.choices('ACTG',k=150))
+                      qual=''.join(rng.choices('!8JDF@?ABCH',k=150))
+                      if label=='wrapped':
+                          qual='\n'.join(qual[j:j+50]for j in (0,50,100))
+                      return f'@read{i} example\n{seq}\n+\n{qual}\n'
+                  raw=''.join(sample(i)for i in range(1000)).encode()
+                  path.write_bytes(gzip.compress(raw,mtime=0) if label=='short-gz' else raw)
+              ref=dump(path,0)
+              assert ref[0] and ref[1] is None,(path,ref[1:])
+              assert all(dump(path,k)==ref for k in [1,2,3])
+              n=len(ref[0])
+              assert n==1000 or label=='fixture'
+              totals=[[] for k in range(4)]
+              orders=list(itertools.permutations(range(4)))
+              rng.shuffle(orders)
+              for order in orders:
+                  for k in order:
+                      choose(k)
+                      t=time.perf_counter()
+                      count=sum(1 for seq in records(path))
+                      totals[k].append(1e3*(time.perf_counter()-t))
+                      assert count==n
+              med=list(map(statistics.median,totals))
+              print('RESULT',label,n,'records',*[round(x,3)for x in med],'saved %',round(100*(1-med[3]/med[0]),2),'wins',sum(y<x for x,y in zip(totals[0],totals[3])))
+          PY
+      - name: Test the IO package
+        if: success() || failure()
+        run: python -m pytest -q skbio/io --disable-warnings --tb=short
