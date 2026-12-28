@@ -1,0 +1,173 @@
+name: Compare FASTQ file reads and check line-number integration separately
+on:
+  push:
+    branches: ['verify/fastq-headers-3c5dcbb']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12', numpy: 'numpy==2.5.5', pandas: 'pandas==2.3.3'}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3c5dcbb0aaf7bb7309af62554e1a7ab6e110f805
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify sources and build from this checkout
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 3c5dcbb0aaf7bb7309af62554e1a7ab6e110f805
+          test "$(git rev-parse HEAD^)" = 95809e9f41e9ef97d7831f848aa8205d12f7fb87
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          python -m pip install setuptools wheel cython '${{ matrix.numpy }}' '${{ matrix.pandas }}' pytest pytest-cov
+          python -m pip install --no-build-isolation -e . '${{ matrix.numpy }}' '${{ matrix.pandas }}'
+          python -m pip install -r ci/requirements.test.txt ruff
+          python -m pip check
+          ruff check .
+      - name: Check the two PR versions and the incoming FASTQ code
+        shell: bash
+        run: |
+          git fetch --no-tags --depth=2 https://github.com/scikit-bio/scikit-bio.git refs/pull/2685/merge
+          trial=$(git rev-parse FETCH_HEAD)
+          git show -s --format="%H %P" "$trial"
+          test "$(git rev-parse "$trial^1")" = "$(git rev-parse HEAD^)"
+          test "$(git rev-parse "$trial^2")" = 4c1e0398186032b645c52607905a99b51f116852
+          test "$(git rev-parse "$trial:skbio/io/format/fastq.py")" = d153001bdebce6bc964857951767e3580cd18b7f
+          test "$(git rev-parse "$trial:skbio/io/format/tests/test_fastq.py")" = f408bb0a1f2ac659b9983df012d67be22a1e7a8d
+          git show "$trial:skbio/io/format/fastq.py" > "$RUNNER_TEMP/numbered.py"
+          git show "$trial:skbio/io/format/tests/test_fastq.py" > "$RUNNER_TEMP/numbered_tests.py"
+          git show HEAD^:skbio/io/format/tests/test_fastq.py > "$RUNNER_TEMP/base_tests.py"
+          git show HEAD^:skbio/io/format/fastq.py > "$RUNNER_TEMP/original.py"
+          git show HEAD^:skbio/io/format/_base.py > "$RUNNER_TEMP/decode.py"
+          status=0
+          git merge-file -p skbio/io/format/fastq.py "$RUNNER_TEMP/original.py" "$RUNNER_TEMP/numbered.py" > "$RUNNER_TEMP/automatic.py" || status=$?
+          test "$status" -le 4
+          echo "CONTROL automatic source merge conflicts $status"
+          grep -nE '^(<<<<<<<|=======|>>>>>>>)' "$RUNNER_TEMP/automatic.py" || true
+          grep -m1 'model name' /proc/cpuinfo
+          for f in Illimina1.8.fq nanopore.fq; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/shenwei356/seqkit/be721f08f04a8122ea4fd56cce7a2ac7027bd3aa/tests/$f.gz" -o "$RUNNER_TEMP/$f.gz"
+            gzip -dc "$RUNNER_TEMP/$f.gz" > "$RUNNER_TEMP/$f"
+          done
+      - name: Run both test sets and compare complete reads before and after the line-number change
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          cat > "$RUNNER_TEMP/compare.py" <<'PY'
+          import ast, io, os, platform, statistics, sys, time, gzip
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          import skbio
+          from skbio.io.format import fastq as fq, _base as b
+          trial=sys.argv[1]
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          print('ENV',trial,platform.python_version(),np.__version__,pd.__version__,skbio.__version__)
+          assert Path(fq.__file__).samefile('skbio/io/format/fastq.py')
+          assert Path(b.__file__).samefile('skbio/io/format/_base.py')
+          def load_fn(file,mod,name):
+              node=next(x for x in ast.parse((tmp/file).read_text()).body if isinstance(x,ast.FunctionDef) and x.name==name)
+              ns=vars(mod).copy()
+              exec(compile(ast.Module(body=[node],type_ignores=[]),file,'exec'),ns)
+              return ns[name]
+          prev=load_fn(trial+'.py',fq,'_parse_quality_scores')
+          prev.__globals__['_decode_qual_to_phred']=load_fn('decode.py',b,'_decode_qual_to_phred')
+          new=fq._parse_quality_scores
+          assert ('lines' in prev.__code__.co_varnames)==(trial=='numbered')
+          def read(src,fn):
+              fq._parse_quality_scores=fn
+              return skbio.read(src,format='fastq',variant='sanger',verify=False)
+          def collect(src,fn):
+              out=[]
+              try:
+                  for rec in read(src,fn):
+                      q=rec.positional_metadata['quality'].to_numpy()
+                      out.append((str(rec),dict(rec.metadata),q.dtype.str,q.tobytes()))
+              except Exception as e:
+                  return out,type(e).__name__,str(e)
+              return out,None,None
+          files=sorted(Path('skbio/io/format/tests/data').glob('*.fastq'))
+          assert len(files)==41
+          for f in files:
+              assert collect(str(f),prev)==collect(str(f),new),f
+          print('CHECK',trial,len(files),'fixtures match including errors')
+          cases=0
+          for prefix in ('','\n \n','@ok\nA\n+\n!\n','\n@ok\nAC\n+\n!\n@\n\n'):
+              for nl in ('\n','\r\n'):
+                  for qual in ('!!','@\n@','!@','!','!@@','!\n\n@','\n!@','\n',''):
+                      for end in ('','\n','\n@second\nAC\n+\n!!','\n@second\nAC\n+other\n!!'):
+                          raw=(prefix+'@test\nAC\n+\n'+qual+end).replace('\n',nl)
+                          a,c=[collect(io.StringIO(raw),f) for f in (prev,new)]
+                          assert a==c,(raw,a,c)
+                          cases+=1
+          assert cases==288
+          print('CHECK',trial,cases,'leading blanks, wrapping, @, truncation and next headers')
+          for name,n in [('Illimina1.8.fq',10000),('nanopore.fq',4000)]:
+              path=tmp/name
+              lines=path.read_bytes().splitlines()
+              assert len(lines)==4*n,(name,len(lines))
+              expected=collect(str(path),prev)
+              assert expected[1] is None and len(expected[0])==n,(name,len(expected[0]),expected[1:])
+              for i,(seq,md,dtype,scores) in enumerate(expected[0]):
+                  h,s,plus,q=lines[4*i:4*i+4]
+                  assert h.startswith(b'@') and plus.startswith(b'+') and h[1:].split()[0].decode()==md['id']
+                  assert s.decode()==seq and dtype=='|u1' and bytes(x-33 for x in q)==scores
+              for suffix in ('','.gz'):
+                  target=str(path)+suffix
+                  for fn in (prev,new):
+                      assert collect(target,fn)==expected
+                  print('CHECK',trial,name+suffix,n,'records agree with independent quality decode and each other')
+                  if trial=='numbered' and suffix:continue
+                  times=[[],[]]
+                  for i in range(8):
+                      for j in [i%2,1-i%2]:
+                          fn=(prev,new)[j]
+                          t=time.perf_counter()
+                          actual=sum(1 for rec in read(target,fn))
+                          times[j].append(1000*(time.perf_counter()-t))
+                          assert actual==n
+                  a,c=map(statistics.median,times)
+                  print('RESULT',trial,name+suffix,n,'ms',round(a,2),round(c,2),'pct saved',round((1-c/a)*100,2),'wins',sum(x>y for x,y in zip(*times)))
+          PY
+          python -m pytest -q skbio/io/format/tests/test_fastq.py skbio/io/format/tests/test_base.py
+          python -u "$RUNNER_TEMP/compare.py" original
+      - name: Try the FASTQ portion of PR 2685 in isolation and preserve numbered headers
+        if: always() && hashFiles('skbio/io/format/fastq.py') != ''
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          cd skbio/io/format
+          git merge-file tests/test_fastq.py "$RUNNER_TEMP/base_tests.py" "$RUNNER_TEMP/numbered_tests.py"
+          python - <<'PY'
+          from pathlib import Path
+          import os
+          path=Path('fastq.py')
+          data=(Path(os.environ['RUNNER_TEMP'])/'numbered.py').read_text()
+          def swap(old,new):
+              global data
+              assert data.count(old)==1
+              data=data.replace(old,new)
+          swap('return np.hstack(phred_scores), (line_number, chunk)','header = (line_number, chunk)\n                break')
+          swap('        prev = chunk\n\n    if qual_len != seq_len:', '        prev = chunk\n    else:\n        header = None\n\n    if qual_len != seq_len:')
+          swap('    return np.hstack(phred_scores), None','    if len(phred_scores) == 1:\n        return phred_scores[0], header\n    return np.hstack(phred_scores), header')
+          path.write_text(data)
+          PY
+          diff -u "$RUNNER_TEMP/numbered.py" fastq.py || test $? = 1
+          cd ../../..
+          git diff --check
+          python -m pytest -q skbio/io/format/tests/test_fastq.py skbio/io/format/tests/test_base.py
+          python -u "$RUNNER_TEMP/compare.py" numbered
